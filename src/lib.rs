@@ -15,13 +15,14 @@ pub struct Flake {
     pub depth: f32,
     phase: f32,
 }
-const MAX: usize = 500;
-static mut FIELD: [Flake; MAX] = [Flake {
+pub const MAX: usize = 500;
+pub const EMPTY: [Flake; MAX] = [Flake {
     x: 0.,
     y: 0.,
     depth: 0.,
     phase: 0.,
 }; MAX];
+static mut FIELD: [Flake; MAX] = EMPTY;
 
 fn random(seed: &mut u32) -> f32 {
     *seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
@@ -52,8 +53,17 @@ fn wrap(x: f32) -> f32 {
 }
 #[no_mangle]
 pub unsafe extern "C" fn step(n: usize, dt: f32, speed: f32, wind: f32, w: f32, h: f32) {
-    for i in 0..n.min(MAX) {
-        let f = &mut FIELD[i];
+    advance(
+        &mut (&mut *(&raw mut FIELD))[..n.min(MAX)],
+        dt,
+        speed,
+        wind,
+        w,
+        h,
+    );
+}
+pub fn advance(points: &mut [Flake], dt: f32, speed: f32, wind: f32, w: f32, h: f32) {
+    for f in points {
         f.phase = wrap(f.phase + dt * (0.1 + 0.15 * f.depth));
         let wave = 1. - 4. * (f.phase - 0.5).abs();
         f.x = wrap(f.x + dt * (wind + wave * 22.) * (0.5 + f.depth) / w);

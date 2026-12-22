@@ -65,7 +65,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           cd dist
+          test -s snow-desk.exe && test -s snow-desk@local.shell-extension.zip || exit 1
           sha256sum -c SHA256SUMS
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
             --verify-tag --title "Snow Desk $GITHUB_REF_NAME" --generate-notes \
-            snow-desk.exe snow-desk@local.shell-extension.zip SHA256SUMS
+            'snow-desk.exe#Windows 11 x64 — snow-desk.exe' \
+            'snow-desk@local.shell-extension.zip#Linux GNOME 50 — snow-desk@local.shell-extension.zip' \
+            SHA256SUMS

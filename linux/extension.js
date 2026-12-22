@@ -18,8 +18,7 @@ const options = [
 export default class Snow extends Extension {
     enable() {
         const bytes = GLib.file_get_contents(this.path + '/flakes.wasm')[1];
-        this.engine = new WebAssembly.Instance(new WebAssembly.Module(bytes)).exports;
-        this.data = new Float32Array(this.engine.memory.buffer, this.engine.init(Date.now()), 2000);
+        this.module = new WebAssembly.Module(bytes);
         this.file = GLib.get_user_config_dir() + '/snow-desk.json';
         this.values = [2, 2, 2, 2, 3];
         if (GLib.file_test(this.file, GLib.FileTest.EXISTS)) {
@@ -65,35 +64,46 @@ export default class Snow extends Extension {
     }
 
     rebuild() {
-        this.layer?.destroy();
-        this.layer = new St.Widget({reactive: false, clip_to_allocation: true});
-        this.layer.set_size(global.stage.width, global.stage.height);
+        for (const screen of this.screens ?? [])
+            screen.layer.destroy();
+        this.screens = Main.layoutManager.monitors.map(m => this.createScreen(m));
+        this.sync();
+    }
+
+    createScreen(monitor) {
+        const engine = new WebAssembly.Instance(this.module).exports;
+        const data = new Float32Array(engine.memory.buffer, engine.init(Date.now() + monitor.index), 2000);
+        const layer = new St.Widget({reactive: false, clip_to_allocation: true});
+        layer.set_position(monitor.x, monitor.y);
+        layer.set_size(monitor.width, monitor.height);
         const group = global.window_group;
         const bg = group.get_children().find(a => a instanceof Meta.BackgroundGroup);
         if (bg)
-            group.insert_child_above(this.layer, bg);
+            group.insert_child_above(layer, bg);
         else
-            group.insert_child_at_index(this.layer, 0);
+            group.insert_child_at_index(layer, 0);
         const [count, speed, size, wind, brightness] = options.map((o, i) => o[1][this.values[i]]);
         this.speed = speed;
         this.wind = wind;
-        this.dots = Array.from({length: count}, (_, i) => {
-            const d = this.data[4*i+2];
+        const dots = Array.from({length: count}, (_, i) => {
+            const d = data[4*i+2];
             const r = Math.max(1, Math.round(size*(0.35+0.65*d)));
             const dot = new St.Widget({width: r, height: r, reactive: false,
                 opacity: Math.round(brightness*(1+1.5*d)),
                 style: 'background-color: white; border-radius: 99px;'});
-            this.layer.add_child(dot);
+            layer.add_child(dot);
             return dot;
         });
-        this.sync();
+        return {monitor, layer, engine, data, dots};
     }
 
     sync(overview = Main.overview.visible) {
-        const active = this.running && !overview &&
-            !hasFullscreen(global.display, Main.layoutManager.monitors,
-                global.workspace_manager.get_active_workspace(), Meta.WindowType);
-        this.layer.visible = active;
+        const windows = global.workspace_manager.get_active_workspace().list_windows();
+        for (const {monitor, layer} of this.screens) {
+            layer.visible = this.running && !overview &&
+                !hasFullscreen(global.display, monitor, windows, Meta.WindowType);
+        }
+        const active = this.screens.some(s => s.layer.visible);
         if (!active && this.timer) {
             GLib.Source.remove(this.timer);
             this.timer = 0;
@@ -101,11 +111,16 @@ export default class Snow extends Extension {
             let last = GLib.get_monotonic_time();
             this.timer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 33, () => {
                 const now = GLib.get_monotonic_time();
-                const {width, height} = this.layer;
-                this.engine.step(this.dots.length, Math.min(0.1, (now-last)/1e6), this.speed, this.wind, width, height);
+                const dt = Math.min(0.1, (now-last)/1e6);
                 last = now;
-                this.dots.forEach((dot, i) => dot.set_translation(
-                    width*this.data[4*i], height*this.data[4*i+1], 0));
+                for (const {layer, engine, dots, data, monitor} of this.screens) {
+                    if (!layer.visible)
+                        continue;
+                    const {width, height} = monitor;
+                    engine.step(dots.length, dt, this.speed, this.wind, width, height);
+                    dots.forEach((dot, i) => dot.set_translation(
+                        width*data[4*i], height*data[4*i+1], 0));
+                }
                 return GLib.SOURCE_CONTINUE;
             });
         }
@@ -118,8 +133,9 @@ export default class Snow extends Extension {
         if (this.timer)
             GLib.Source.remove(this.timer);
         this.timer = 0;
-        this.layer.destroy();
+        for (const screen of this.screens)
+            screen.layer.destroy();
         this.button.destroy();
-        this.layer = this.button = this.engine = this.data = this.dots = this.signals = null;
+        this.screens = this.button = this.module = this.signals = null;
     }
 }

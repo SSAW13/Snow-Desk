@@ -66,7 +66,14 @@ extern "system" {
     fn SetWindowPos(hwnd: H, after: H, x: i32, y: i32, w: i32, h: i32, flags: u32) -> i32;
     fn ShowWindow(hwnd: H, cmd: i32) -> i32;
     fn GetClassNameA(h: H, name: *mut u8, len: i32) -> i32;
-    fn GetForegroundWindow() -> H;
+    fn EnumDisplayMonitors(
+        dc: H,
+        clip: H,
+        callback: unsafe extern "system" fn(H, H, *const [i32; 4], H) -> i32,
+        data: H,
+    ) -> i32;
+    fn EnumWindows(callback: unsafe extern "system" fn(H, H) -> i32, data: H) -> i32;
+    fn IsWindowVisible(h: H) -> i32;
     fn GetShellWindow() -> H;
     fn GetWindowRect(hwnd: H, r: *mut i32) -> i32;
     fn IsIconic(hwnd: H) -> i32;
@@ -130,16 +137,34 @@ const KEY: H = 0x80000001u32 as i32 as H;
 const PATH: S = c"Software\\SnowDesk".as_ptr().cast();
 const VALUE: S = c"Settings".as_ptr().cast();
 static mut SETTINGS: [u8; 5] = [2, 2, 2, 2, 3];
-static mut SNOW: H = 0;
+#[link(name = "dwmapi", kind = "raw-dylib")]
+extern "system" {
+    fn DwmGetWindowAttribute(h: H, attr: u32, value: *mut u32, size: u32) -> i32;
+}
+#[derive(Clone, Copy)]
+struct Screen {
+    rect: [i32; 4],
+    hwnd: H,
+    dc: H,
+    bits: *mut u32,
+    covered: bool,
+    visible: bool,
+    points: [flakes::Flake; flakes::MAX],
+}
+static mut SCREENS: [Screen; 16] = [Screen {
+    rect: [0; 4],
+    hwnd: 0,
+    dc: 0,
+    bits: core::ptr::null_mut(),
+    covered: false,
+    visible: false,
+    points: flakes::EMPTY,
+}; 16];
+static mut COUNT: usize = 0;
 static mut BUTTON: H = 0;
-static mut DC: H = 0;
-static mut BITS: *mut u32 = core::ptr::null_mut();
-static mut POINTS: *const flakes::Flake = core::ptr::null();
 static mut W: i32 = 0;
-static mut HEIGHT: i32 = 0;
 static mut PAUSED: bool = false;
-static mut BUTTON_HIDDEN: bool = false;
-static mut HIDDEN: bool = false;
+static mut SCAN: u32 = 0;
 static mut TASKBAR: u32 = 0;
 static mut LAST: u32 = 0;
 
@@ -202,91 +227,174 @@ unsafe fn menu() {
         _ => (),
     }
     SetWindowPos(BUTTON, 1, 0, 0, 0, 0, 0x13);
-    SetWindowPos(SNOW, 1, 0, 0, 0, 0, 0x13);
+    for i in 0..COUNT {
+        SetWindowPos(SCREENS[i].hwnd, 1, 0, 0, 0, 0, 0x13);
+    }
+    SCAN = 0;
 }
-unsafe fn fullscreen() -> bool {
-    let h = GetForegroundWindow();
+
+unsafe extern "system" fn add_screen(_: H, _: H, rect: *const [i32; 4], instance: H) -> i32 {
+    if COUNT >= 16 {
+        return 0;
+    }
+    let [x, y, right, bottom] = *rect;
+    let (width, height) = (right - x, bottom - y);
+    if width <= 0 || height <= 0 {
+        return 1;
+    }
+    let dc = CreateCompatibleDC(0);
+    let mut bits = core::ptr::null_mut();
+    let info = [40, width, -height, 0x200001, 0, 0, 0, 0, 0, 0];
+    let bitmap = CreateDIBSection(dc, info.as_ptr(), 0, &mut bits, 0, 0);
+    if bitmap == 0 || dc == 0 {
+        ExitProcess(2)
+    }
+    SelectObject(dc, bitmap);
+    let hwnd = CreateWindowExA(
+        0x080800a0,
+        CLASS,
+        c"Snow Desk".as_ptr().cast(),
+        0x80000000,
+        x,
+        y,
+        width,
+        height,
+        0,
+        0,
+        instance,
+        0,
+    );
+    if hwnd == 0 {
+        ExitProcess(3)
+    }
+    let screen = &mut SCREENS[COUNT];
+    screen.rect = *rect;
+    screen.hwnd = hwnd;
+    screen.dc = dc;
+    screen.bits = bits;
+    let seed = GetTickCount().wrapping_add(COUNT as u32);
+    screen
+        .points
+        .as_mut_ptr()
+        .copy_from_nonoverlapping(flakes::init(seed), flakes::MAX);
+    COUNT += 1;
+    1
+}
+
+// Skip desktop surfaces, hidden virtual desktops and our own overlays.
+unsafe extern "system" fn inspect_window(h: H, _: H) -> i32 {
+    if h == BUTTON
+        || h == GetShellWindow()
+        || IsWindowVisible(h) == 0
+        || IsIconic(h) != 0
+        || (0..COUNT).any(|i| SCREENS[i].hwnd == h)
+    {
+        return 1;
+    }
     let mut r = [0; 4];
+    if GetWindowRect(h, r.as_mut_ptr()) == 0 {
+        return 1;
+    }
     let mut name = [0u8; 32];
     let len = GetClassNameA(h, name.as_mut_ptr(), 32);
     if matches!(
         &name[..len as usize],
-        b"WorkerW" | b"Progman" | b"Shell_TrayWnd"
+        b"WorkerW" | b"Progman" | b"Shell_TrayWnd" | b"Shell_SecondaryTrayWnd"
     ) {
-        return false;
+        return 1;
     }
-    h != 0
-        && h != SNOW
-        && h != BUTTON
-        && h != GetShellWindow()
-        && IsIconic(h) == 0
-        && GetWindowRect(h, r.as_mut_ptr()) != 0
-        && r[0] <= 0
-        && r[1] <= 0
-        && r[2] >= W
-        && r[3] >= HEIGHT
-}
-unsafe fn frame() {
-    let full = fullscreen();
-    let hide = PAUSED || full;
-    if hide != HIDDEN {
-        HIDDEN = hide;
-        ShowWindow(SNOW, if hide { 0 } else { 8 });
-        SetTimer(SNOW, 1, if hide { 350 } else { 33 }, 0);
+    let mut cloaked = 0;
+    if DwmGetWindowAttribute(h, 14, &mut cloaked, 4) == 0 && cloaked != 0 {
+        return 1;
     }
-    if full != BUTTON_HIDDEN {
-        BUTTON_HIDDEN = full;
-        ShowWindow(BUTTON, if full { 0 } else { 8 });
-        if !full {
-            SetWindowPos(BUTTON, 1, 0, 0, 0, 0, 0x13);
+    for i in 0..COUNT {
+        let [x, y, right, bottom] = SCREENS[i].rect;
+        if r[0] <= x && r[1] <= y && r[2] >= right && r[3] >= bottom {
+            SCREENS[i].covered = true;
         }
     }
-    if !full && !hide && LAST == 0 {
-        SetWindowPos(SNOW, 1, 0, 0, 0, 0, 0x13);
-    }
-    if hide {
-        LAST = 0;
-        return;
-    }
+    1
+}
+unsafe fn frame() {
     let now = GetTickCount();
+    if SCAN == 0 || now.wrapping_sub(SCAN) >= 300 {
+        SCAN = now;
+        for i in 0..COUNT {
+            SCREENS[i].covered = false;
+        }
+        EnumWindows(inspect_window, 0);
+        let mut active = false;
+        for i in 0..COUNT {
+            let show = !PAUSED && !SCREENS[i].covered;
+            active |= show;
+            if SCREENS[i].visible != show {
+                SCREENS[i].visible = show;
+                SetWindowPos(
+                    SCREENS[i].hwnd,
+                    1,
+                    0,
+                    0,
+                    0,
+                    0,
+                    if show { 0x53 } else { 0x93 },
+                );
+            }
+        }
+        let primary_full = (0..COUNT).any(|i| SCREENS[i].rect[..2] == [0, 0] && SCREENS[i].covered);
+        if primary_full {
+            ShowWindow(BUTTON, 0);
+        } else if IsWindowVisible(BUTTON) == 0 {
+            SetWindowPos(BUTTON, 1, 0, 0, 0, 0, 0x53);
+        }
+        SetTimer(BUTTON, 1, if active { 33 } else { 350 }, 0);
+    }
     let dt = now.wrapping_sub(LAST).min(100) as f32 / 1000.;
     LAST = now;
+    for i in 0..COUNT {
+        if SCREENS[i].visible {
+            draw(&mut SCREENS[i], dt);
+        }
+    }
+}
+unsafe fn draw(screen: &mut Screen, dt: f32) {
+    let [x0, y0, right, bottom] = screen.rect;
+    let (width, height) = (right - x0, bottom - y0);
     let [a, b, c, d, e] = SETTINGS.map(usize::from);
     let count = [40, 100, 180, 300, 500][a];
-    flakes::step(
-        count,
+    flakes::advance(
+        &mut screen.points[..count],
         dt,
         [0.5, 0.75, 1., 1.5, 2.][b],
         [-80., -35., 0., 35., 80.][d],
-        W as f32,
-        HEIGHT as f32,
+        width as f32,
+        height as f32,
     );
     // Top-down premultiplied BGRA, transparent outside the flakes.
-    BITS.write_bytes(0, (W * HEIGHT) as usize);
+    screen.bits.write_bytes(0, (width * height) as usize);
     for i in 0..count {
-        let f = *POINTS.add(i);
-        let x = (f.x * W as f32) as i32;
-        let y = (f.y * HEIGHT as f32) as i32;
+        let f = screen.points[i];
+        let x = (f.x * width as f32) as i32;
+        let y = (f.y * height as f32) as i32;
         let radius = (c + 1) as f32 * (0.35 + 0.65 * f.depth);
         let r = radius as i32;
         for j in -r..=r {
             for k in -r..=r {
-                if (x + k) as u32 >= W as u32 || (y + j) as u32 >= HEIGHT as u32 {
+                if (x + k) as u32 >= width as u32 || (y + j) as u32 >= height as u32 {
                     continue;
                 }
                 let alpha = (radius * radius + 0.5 - (j * j + k * k) as f32).clamp(0., 1.)
                     * (e + 1) as f32
                     * (20. + 30. * f.depth);
-                *BITS.add(((y + j) * W + x + k) as usize) = alpha as u32 * 0x01010101;
+                *screen.bits.add(((y + j) * width + x + k) as usize) = alpha as u32 * 0x01010101;
             }
         }
     }
     UpdateLayeredWindow(
-        SNOW,
+        screen.hwnd,
         0,
-        [0, 0].as_ptr(),
-        [W, HEIGHT].as_ptr(),
-        DC,
+        [x0, y0].as_ptr(),
+        [width, height].as_ptr(),
+        screen.dc,
         [0, 0].as_ptr(),
         0,
         [0, 0, 255, 1].as_ptr(),
@@ -299,7 +407,7 @@ unsafe extern "system" fn procedure(h: H, m: u32, w: H, l: H) -> H {
         return 0;
     }
     match m {
-        0x113 if h == SNOW => frame(),
+        0x113 if h == BUTTON => frame(),
         0x202 | 0x205 if h == BUTTON => menu(),
         0x8001 if l == 0x202 || l == 0x205 => menu(),
         15 if h == BUTTON => {
@@ -331,7 +439,7 @@ pub unsafe extern "system" fn start() -> ! {
     }
     SetProcessDPIAware();
     W = GetSystemMetrics(0);
-    HEIGHT = GetSystemMetrics(1);
+
     let instance = GetModuleHandleA(0);
     let cl = Class {
         style: 0,
@@ -355,29 +463,7 @@ pub unsafe extern "system" fn start() -> ! {
     {
         SETTINGS = v;
     }
-    POINTS = flakes::init(GetTickCount());
-    DC = CreateCompatibleDC(0);
-    let info = [40, W, -HEIGHT, 0x200001, 0, 0, 0, 0, 0, 0];
-    let bmp = CreateDIBSection(DC, info.as_ptr(), 0, &raw mut BITS, 0, 0);
-    if bmp == 0 || DC == 0 {
-        ExitProcess(2)
-    }
-    SelectObject(DC, bmp);
-    // Layered, click-through tool window without activation.
-    SNOW = CreateWindowExA(
-        0x080800a0,
-        CLASS,
-        c"Snow Desk".as_ptr().cast(),
-        0x80000000,
-        0,
-        0,
-        W,
-        HEIGHT,
-        0,
-        0,
-        instance,
-        0,
-    );
+    EnumDisplayMonitors(0, 0, add_screen, instance);
     BUTTON = CreateWindowExA(
         0x08000080,
         CLASS,
@@ -392,14 +478,13 @@ pub unsafe extern "system" fn start() -> ! {
         instance,
         0,
     );
-    if SNOW == 0 || BUTTON == 0 {
+    if COUNT == 0 || BUTTON == 0 {
         ExitProcess(3)
     }
     TASKBAR = RegisterWindowMessageA(c"TaskbarCreated".as_ptr().cast());
     tray(0);
     SetWindowPos(BUTTON, 1, 0, 0, 0, 0, 0x53);
-    SetWindowPos(SNOW, 1, 0, 0, 0, 0, 0x53);
-    SetTimer(SNOW, 1, 33, 0);
+    frame();
     let mut msg = [0isize; 8];
     while GetMessageA(msg.as_mut_ptr(), 0, 0, 0) > 0 {
         DispatchMessageA(msg.as_ptr());
