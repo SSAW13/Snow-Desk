@@ -3,6 +3,8 @@
 #![windows_subsystem = "windows"]
 #[path = "../src/lib.rs"]
 mod flakes;
+mod media;
+mod player;
 #[link(name = "kernel32", kind = "raw-dylib")]
 extern "system" {
     fn ExitProcess(code: u32) -> !;
@@ -60,6 +62,16 @@ extern "system" {
         p: H,
     ) -> H;
     fn LoadCursorA(h: H, id: H) -> H;
+    fn CreateIcon(
+        instance: H,
+        width: i32,
+        height: i32,
+        planes: u8,
+        bpp: u8,
+        mask: *const u8,
+        color: *const u8,
+    ) -> H;
+    fn DestroyIcon(icon: H) -> i32;
     fn LoadIconA(h: H, id: H) -> H;
     fn SetProcessDPIAware() -> i32;
     fn GetSystemMetrics(i: i32) -> i32;
@@ -81,6 +93,7 @@ extern "system" {
     fn GetMessageA(m: *mut H, h: H, a: u32, b: u32) -> i32;
     fn DispatchMessageA(m: *const H) -> H;
     fn DefWindowProcA(h: H, m: u32, w: H, l: H) -> H;
+    fn KillTimer(h: H, id: usize) -> i32;
     fn SetTimer(h: H, id: usize, ms: u32, cb: H) -> usize;
     fn CreatePopupMenu() -> H;
     fn AppendMenuA(menu: H, flags: u32, id: H, label: S) -> i32;
@@ -99,7 +112,8 @@ extern "system" {
     ) -> i32;
     fn GetDC(h: H) -> H;
     fn ReleaseDC(h: H, dc: H) -> i32;
-    fn DrawTextA(dc: H, s: S, n: i32, r: *mut i32, flags: u32) -> i32;
+    fn GetCursorPos(pos: *mut i32) -> i32;
+    fn PostMessageA(h: H, m: u32, w: H, l: H) -> i32;
     fn RegisterWindowMessageA(s: S) -> u32;
 }
 #[link(name = "gdi32", kind = "raw-dylib")]
@@ -162,7 +176,7 @@ static mut SCREENS: [Screen; 16] = [Screen {
 }; 16];
 static mut COUNT: usize = 0;
 static mut BUTTON: H = 0;
-static mut W: i32 = 0;
+
 static mut PAUSED: bool = false;
 static mut SCAN: u32 = 0;
 static mut TASKBAR: u32 = 0;
@@ -176,11 +190,48 @@ unsafe fn tray(cmd: u32) {
     t.id = 1;
     t.flags = 7;
     t.msg = 0x8001;
-    t.icon = LoadIconA(0, 32512);
+    // High-contrast snowflake on a blue disc.
+    let mut pixels = [0u32; 256];
+    let mut mask = [0xffu8; 32];
+    for y in 0i32..16 {
+        for x in 0i32..16 {
+            let (a, b) = ((2 * x - 15).abs(), (2 * y - 15).abs());
+            if a * a + b * b > 240 {
+                continue;
+            }
+            let i = (y * 16 + x) as usize;
+            mask[i / 8] &= !(128 >> (i % 8));
+            pixels[i] = if (a == 1 || b == 1 || (a == b && a <= 9)) && a + b < 21 {
+                0xffffffff
+            } else {
+                0xff1477af
+            };
+        }
+    }
+    let icon = CreateIcon(
+        GetModuleHandleA(0),
+        16,
+        16,
+        1,
+        32,
+        mask.as_ptr(),
+        pixels.as_ptr().cast(),
+    );
+    t.icon = if icon == 0 { LoadIconA(0, 32512) } else { icon };
     for (i, c) in "Snow Desk".encode_utf16().enumerate() {
         t.tip[i] = c;
     }
-    Shell_NotifyIconW(cmd, &t);
+    let ok = Shell_NotifyIconW(cmd, &t);
+    if icon != 0 {
+        DestroyIcon(icon);
+    }
+    if cmd == 0 {
+        if ok == 0 {
+            SetTimer(BUTTON, 3, 2000, 0);
+        } else {
+            KillTimer(BUTTON, 3);
+        }
+    }
 }
 unsafe fn menu() {
     let root = CreatePopupMenu();
@@ -212,7 +263,10 @@ unsafe fn menu() {
     }
     AppendMenuA(root, 0, 2, c"Exit".as_ptr().cast());
     SetForegroundWindow(BUTTON);
-    let cmd = TrackPopupMenu(root, 0x10a, W - 16, 52, 0, BUTTON, 0);
+    let mut pos = [0; 2];
+    GetCursorPos(pos.as_mut_ptr());
+    let cmd = TrackPopupMenu(root, 0x102, pos[0], pos[1], 0, BUTTON, 0);
+    PostMessageA(BUTTON, 0, 0, 0);
     DestroyMenu(root);
     match cmd {
         1 => PAUSED = !PAUSED,
@@ -226,7 +280,7 @@ unsafe fn menu() {
         }
         _ => (),
     }
-    SetWindowPos(BUTTON, 1, 0, 0, 0, 0, 0x13);
+
     for i in 0..COUNT {
         SetWindowPos(SCREENS[i].hwnd, 1, 0, 0, 0, 0, 0x13);
     }
@@ -284,6 +338,7 @@ unsafe extern "system" fn add_screen(_: H, _: H, rect: *const [i32; 4], instance
 // Skip desktop surfaces, hidden virtual desktops and our own overlays.
 unsafe extern "system" fn inspect_window(h: H, _: H) -> i32 {
     if h == BUTTON
+        || h == player::WINDOW
         || h == GetShellWindow()
         || IsWindowVisible(h) == 0
         || IsIconic(h) != 0
@@ -339,12 +394,6 @@ unsafe fn frame() {
                     if show { 0x53 } else { 0x93 },
                 );
             }
-        }
-        let primary_full = (0..COUNT).any(|i| SCREENS[i].rect[..2] == [0, 0] && SCREENS[i].covered);
-        if primary_full {
-            ShowWindow(BUTTON, 0);
-        } else if IsWindowVisible(BUTTON) == 0 {
-            SetWindowPos(BUTTON, 1, 0, 0, 0, 0, 0x53);
         }
         SetTimer(BUTTON, 1, if active { 33 } else { 350 }, 0);
     }
@@ -407,22 +456,17 @@ unsafe extern "system" fn procedure(h: H, m: u32, w: H, l: H) -> H {
         return 0;
     }
     match m {
-        0x113 if h == BUTTON => frame(),
-        0x202 | 0x205 if h == BUTTON => menu(),
-        0x8001 if l == 0x202 || l == 0x205 => menu(),
-        15 if h == BUTTON => {
+        0x113 if h == BUTTON && w == 1 => frame(),
+        0x113 if h == BUTTON && w == 3 => {
+            KillTimer(BUTTON, 3);
+            tray(0);
+        }
+        0x113 if h == BUTTON && w == 2 => player::tick(),
+        0x8001 if h == BUTTON && (l == 0x202 || l == 0x205) => menu(),
+        0x202 if h == player::WINDOW => player::click(l),
+        15 if h == player::WINDOW => {
             DefWindowProcA(h, m, w, l);
-            let dc = GetDC(h);
-            SetBkMode(dc, 1);
-            SetTextColor(dc, 0xffffff);
-            DrawTextA(
-                dc,
-                c"Snow  v".as_ptr().cast(),
-                -1,
-                [0, 0, 84, 32].as_mut_ptr(),
-                37,
-            );
-            ReleaseDC(h, dc);
+            player::paint();
         }
         16 => {
             tray(2);
@@ -438,7 +482,6 @@ pub unsafe extern "system" fn start() -> ! {
         ExitProcess(0)
     }
     SetProcessDPIAware();
-    W = GetSystemMetrics(0);
 
     let instance = GetModuleHandleA(0);
     let cl = Class {
@@ -448,7 +491,7 @@ pub unsafe extern "system" fn start() -> ! {
         instance,
         icon: 0,
         cursor: LoadCursorA(0, 32512),
-        brush: 14,
+        brush: 0,
         menu: 0,
         name: CLASS,
     };
@@ -469,10 +512,10 @@ pub unsafe extern "system" fn start() -> ! {
         CLASS,
         c"Snow settings".as_ptr().cast(),
         0x80000000,
-        W - 100,
-        14,
-        84,
-        32,
+        0,
+        0,
+        0,
+        0,
         0,
         0,
         instance,
@@ -483,7 +526,7 @@ pub unsafe extern "system" fn start() -> ! {
     }
     TASKBAR = RegisterWindowMessageA(c"TaskbarCreated".as_ptr().cast());
     tray(0);
-    SetWindowPos(BUTTON, 1, 0, 0, 0, 0, 0x53);
+    player::init(instance);
     frame();
     let mut msg = [0isize; 8];
     while GetMessageA(msg.as_mut_ptr(), 0, 0, 0) > 0 {

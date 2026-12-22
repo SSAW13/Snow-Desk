@@ -1,3 +1,4 @@
+import {DesktopPlayer} from './player.js';
 import {hasFullscreen} from './fullscreen.js';
 import GLib from 'gi://GLib';
 import St from 'gi://St';
@@ -34,6 +35,7 @@ export default class Snow extends Extension {
         const toggle = new PopupMenu.PopupSwitchMenuItem('Снег', true);
         this.button.menu.addMenuItem(toggle);
         this.running = true;
+        this.player = new DesktopPlayer();
         toggle.connect('toggled', (_, on) => { this.running = on; this.sync(); });
         options.forEach(([title, levels], i) => {
             const sub = new PopupMenu.PopupSubMenuMenuItem(title);
@@ -64,9 +66,13 @@ export default class Snow extends Extension {
     }
 
     rebuild() {
+        this.player.place(null);
         for (const screen of this.screens ?? [])
             screen.layer.destroy();
         this.screens = Main.layoutManager.monitors.map(m => this.createScreen(m));
+        const primary = this.screens.find(s => s.monitor.index === Main.layoutManager.primaryIndex);
+        if (primary)
+            this.player.place(primary.layer, primary.monitor);
         this.sync();
     }
 
@@ -82,6 +88,8 @@ export default class Snow extends Extension {
             group.insert_child_above(layer, bg);
         else
             group.insert_child_at_index(layer, 0);
+        const snow = new St.Widget({reactive: false, width: monitor.width, height: monitor.height});
+        layer.add_child(snow);
         const [count, speed, size, wind, brightness] = options.map((o, i) => o[1][this.values[i]]);
         this.speed = speed;
         this.wind = wind;
@@ -91,19 +99,20 @@ export default class Snow extends Extension {
             const dot = new St.Widget({width: r, height: r, reactive: false,
                 opacity: Math.round(brightness*(1+1.5*d)),
                 style: 'background-color: white; border-radius: 99px;'});
-            layer.add_child(dot);
+            snow.add_child(dot);
             return dot;
         });
-        return {monitor, layer, engine, data, dots};
+        return {monitor, layer, snow, engine, data, dots};
     }
 
     sync(overview = Main.overview.visible) {
         const windows = global.workspace_manager.get_active_workspace().list_windows();
-        for (const {monitor, layer} of this.screens) {
-            layer.visible = this.running && !overview &&
+        for (const {monitor, layer, snow} of this.screens) {
+            snow.visible = this.running;
+            layer.visible = !overview &&
                 !hasFullscreen(global.display, monitor, windows, Meta.WindowType);
         }
-        const active = this.screens.some(s => s.layer.visible);
+        const active = this.running && this.screens.some(s => s.layer.visible);
         if (!active && this.timer) {
             GLib.Source.remove(this.timer);
             this.timer = 0;
@@ -127,6 +136,8 @@ export default class Snow extends Extension {
     }
 
     disable() {
+        this.player.destroy();
+        this.player = null;
         GLib.Source.remove(this.watch);
         for (const [obj, id] of this.signals)
             obj.disconnect(id);

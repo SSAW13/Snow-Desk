@@ -21,19 +21,20 @@ jobs:
           sudo apt-get install -y gjs zip unzip
           rustup toolchain install stable --profile minimal --target wasm32-unknown-unknown
           rustup toolchain install nightly --profile minimal --component rust-src
-      - name: Test engine and fullscreen detection
+      - name: Test engine, fullscreen detection and media controls
         run: |
           cargo +stable test --locked --lib
           gjs -m tests/fullscreen.js
+          gjs -m tests/player.js
       - name: Package GNOME Shell extension
         run: |
           cargo +stable build --locked --lib --release --target wasm32-unknown-unknown
           cp target/wasm32-unknown-unknown/release/flakes.wasm linux/
           mkdir -p dist
           cd linux
-          zip -j ../dist/snow-desk@local.shell-extension.zip metadata.json extension.js fullscreen.js flakes.wasm
+          zip -j ../dist/snow-desk@local.shell-extension.zip metadata.json extension.js fullscreen.js player.js flakes.wasm
           unzip -t ../dist/snow-desk@local.shell-extension.zip
-      - name: Cross-compile Windows 11 x64
+      - name: Cross-compile Windows 10 and 11 x64
         run: |
           cargo +nightly rustc --manifest-path windows/Cargo.toml --release \
             -Zbuild-std=core -Zbuild-std-features=compiler-builtins-mem \
@@ -69,6 +70,6 @@ jobs:
           sha256sum -c SHA256SUMS
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
             --verify-tag --title "Snow Desk $GITHUB_REF_NAME" --generate-notes \
-            'snow-desk.exe#Windows 11 x64 — snow-desk.exe' \
+            'snow-desk.exe#Windows 10 and 11 x64 — snow-desk.exe' \
             'snow-desk@local.shell-extension.zip#Linux GNOME 50 — snow-desk@local.shell-extension.zip' \
             SHA256SUMS
