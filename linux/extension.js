@@ -1,3 +1,4 @@
+import {hasFullscreen} from './fullscreen.js';
 import GLib from 'gi://GLib';
 import St from 'gi://St';
 import Meta from 'gi://Meta';
@@ -49,11 +50,18 @@ export default class Snow extends Extension {
         });
         this.signals = [
             [global.display, 'in-fullscreen-changed', () => this.sync()],
+            [global.display, 'notify::focus-window', () => this.sync()],
+            [global.workspace_manager, 'active-workspace-changed', () => this.sync()],
             [Main.layoutManager, 'monitors-changed', () => this.rebuild()],
             [Main.overview, 'showing', () => this.sync(true)],
             [Main.overview, 'hidden', () => this.sync()],
         ].map(([obj, name, cb]) => [obj, obj.connect(name, cb)]);
         this.rebuild();
+        // Borderless windows may resize without a fullscreen or focus event.
+        this.watch = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 500, () => {
+            this.sync();
+            return GLib.SOURCE_CONTINUE;
+        });
     }
 
     rebuild() {
@@ -83,7 +91,8 @@ export default class Snow extends Extension {
 
     sync(overview = Main.overview.visible) {
         const active = this.running && !overview &&
-            !Main.layoutManager.monitors.some(m => global.display.get_monitor_in_fullscreen(m.index));
+            !hasFullscreen(global.display, Main.layoutManager.monitors,
+                global.workspace_manager.get_active_workspace(), Meta.WindowType);
         this.layer.visible = active;
         if (!active && this.timer) {
             GLib.Source.remove(this.timer);
@@ -103,6 +112,7 @@ export default class Snow extends Extension {
     }
 
     disable() {
+        GLib.Source.remove(this.watch);
         for (const [obj, id] of this.signals)
             obj.disconnect(id);
         if (this.timer)

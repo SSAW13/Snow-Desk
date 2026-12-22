@@ -1,0 +1,71 @@
+name: Snow Desk release
+on:
+  push:
+    tags: ['v*']
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gjs zip unzip
+          rustup toolchain install stable --profile minimal --target wasm32-unknown-unknown
+          rustup toolchain install nightly --profile minimal --component rust-src
+      - name: Test engine and fullscreen detection
+        run: |
+          cargo +stable test --locked --lib
+          gjs -m tests/fullscreen.js
+      - name: Package GNOME Shell extension
+        run: |
+          cargo +stable build --locked --lib --release --target wasm32-unknown-unknown
+          cp target/wasm32-unknown-unknown/release/flakes.wasm linux/
+          mkdir -p dist
+          cd linux
+          zip -j ../dist/snow-desk@local.shell-extension.zip metadata.json extension.js fullscreen.js flakes.wasm
+          unzip -t ../dist/snow-desk@local.shell-extension.zip
+      - name: Cross-compile Windows 11 x64
+        run: |
+          cargo +nightly rustc --manifest-path windows/Cargo.toml --release \
+            -Zbuild-std=core -Zbuild-std-features=compiler-builtins-mem \
+            --target x86_64-pc-windows-msvc -- \
+            -C linker=rust-lld -C link-arg=/entry:start -C link-arg=/nodefaultlib
+          cp windows/target/x86_64-pc-windows-msvc/release/snow-desk.exe dist/
+          cd dist
+          objdump -f snow-desk.exe | grep -F pei-x86-64
+          sha256sum snow-desk.exe *.zip > SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: snow-desk
+          path: dist/
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: snow-desk
+          path: dist
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd dist
+          sha256sum -c SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+            --verify-tag --title "Snow Desk $GITHUB_REF_NAME" --generate-notes \
+            snow-desk.exe snow-desk@local.shell-extension.zip SHA256SUMS
