@@ -5,6 +5,7 @@
 mod flakes;
 mod media;
 mod player;
+mod visibility;
 #[link(name = "kernel32", kind = "raw-dylib")]
 extern "system" {
     fn ExitProcess(code: u32) -> !;
@@ -73,7 +74,9 @@ extern "system" {
     ) -> H;
     fn DestroyIcon(icon: H) -> i32;
     fn LoadIconA(h: H, id: H) -> H;
-    fn SetProcessDPIAware() -> i32;
+    fn IsZoomed(h: H) -> i32;
+    fn MonitorFromWindow(h: H, flags: u32) -> H;
+    fn GetWindowLongW(h: H, index: i32) -> i32;
     fn GetSystemMetrics(i: i32) -> i32;
     fn SetWindowPos(hwnd: H, after: H, x: i32, y: i32, w: i32, h: i32, flags: u32) -> i32;
     fn ShowWindow(hwnd: H, cmd: i32) -> i32;
@@ -151,12 +154,17 @@ const KEY: H = 0x80000001u32 as i32 as H;
 const PATH: S = c"Software\\SnowDesk".as_ptr().cast();
 const VALUE: S = c"Settings".as_ptr().cast();
 static mut SETTINGS: [u8; 5] = [2, 2, 2, 2, 3];
+#[link(name = "shcore", kind = "raw-dylib")]
+extern "system" {
+    fn SetProcessDpiAwareness(mode: i32) -> i32;
+}
 #[link(name = "dwmapi", kind = "raw-dylib")]
 extern "system" {
     fn DwmGetWindowAttribute(h: H, attr: u32, value: *mut u32, size: u32) -> i32;
 }
 #[derive(Clone, Copy)]
 struct Screen {
+    monitor: H,
     rect: [i32; 4],
     hwnd: H,
     dc: H,
@@ -166,6 +174,7 @@ struct Screen {
     points: [flakes::Flake; flakes::MAX],
 }
 static mut SCREENS: [Screen; 16] = [Screen {
+    monitor: 0,
     rect: [0; 4],
     hwnd: 0,
     dc: 0,
@@ -294,7 +303,7 @@ unsafe fn menu() {
     SCAN = 0;
 }
 
-unsafe extern "system" fn add_screen(_: H, _: H, rect: *const [i32; 4], instance: H) -> i32 {
+unsafe extern "system" fn add_screen(monitor: H, _: H, rect: *const [i32; 4], instance: H) -> i32 {
     if COUNT >= 16 {
         return 0;
     }
@@ -329,6 +338,7 @@ unsafe extern "system" fn add_screen(_: H, _: H, rect: *const [i32; 4], instance
         ExitProcess(3)
     }
     let screen = &mut SCREENS[COUNT];
+    screen.monitor = monitor;
     screen.rect = *rect;
     screen.hwnd = hwnd;
     screen.dc = dc;
@@ -353,15 +363,28 @@ unsafe extern "system" fn inspect_window(h: H, _: H) -> i32 {
     {
         return 1;
     }
-    let mut r = [0; 4];
-    if GetWindowRect(h, r.as_mut_ptr()) == 0 {
+    // Ignore transient tool windows, non-activating overlays and pop-up menus.
+    let ex = GetWindowLongW(h, -20);
+    if ex & 0x00040000 == 0 && ex & 0x08000080 != 0 {
+        return 1;
+    }
+    // DWMWA_EXTENDED_FRAME_BOUNDS excludes the transparent resize margins.
+    let mut r = [0i32; 4];
+    if DwmGetWindowAttribute(h, 9, r.as_mut_ptr().cast(), 16) < 0
+        && GetWindowRect(h, r.as_mut_ptr()) == 0
+    {
         return 1;
     }
     let mut name = [0u8; 32];
     let len = GetClassNameA(h, name.as_mut_ptr(), 32);
     if matches!(
         &name[..len as usize],
-        b"WorkerW" | b"Progman" | b"Shell_TrayWnd" | b"Shell_SecondaryTrayWnd"
+        b"WorkerW"
+            | b"Progman"
+            | b"Shell_TrayWnd"
+            | b"Shell_SecondaryTrayWnd"
+            | b"#32768"
+            | b"tooltips_class32"
     ) {
         return 1;
     }
@@ -369,9 +392,13 @@ unsafe extern "system" fn inspect_window(h: H, _: H) -> i32 {
     if DwmGetWindowAttribute(h, 14, &mut cloaked, 4) == 0 && cloaked != 0 {
         return 1;
     }
+    let zoomed = (IsZoomed(h) != 0).then(|| MonitorFromWindow(h, 2));
     for i in 0..COUNT {
-        let [x, y, right, bottom] = SCREENS[i].rect;
-        if r[0] <= x && r[1] <= y && r[2] >= right && r[3] >= bottom {
+        if visibility::occupies(
+            r,
+            SCREENS[i].rect,
+            zoomed.map(|id| id == SCREENS[i].monitor),
+        ) {
             SCREENS[i].covered = true;
         }
     }
@@ -379,12 +406,22 @@ unsafe extern "system" fn inspect_window(h: H, _: H) -> i32 {
 }
 unsafe fn frame() {
     let now = GetTickCount();
-    if SCAN == 0 || now.wrapping_sub(SCAN) >= 300 {
+    if SCAN == 0 || now.wrapping_sub(SCAN) >= 180 {
         SCAN = now;
         for i in 0..COUNT {
             SCREENS[i].covered = false;
         }
-        EnumWindows(inspect_window, 0);
+        if EnumWindows(inspect_window, 0) == 0 {
+            for i in 0..COUNT {
+                SCREENS[i].covered = true;
+            }
+        }
+        if player::WINDOW != 0
+            && (0..COUNT).any(|i| SCREENS[i].rect[..2] == [0, 0] && SCREENS[i].covered)
+            && IsWindowVisible(player::WINDOW) != 0
+        {
+            ShowWindow(player::WINDOW, 0);
+        }
         let mut active = false;
         for i in 0..COUNT {
             let show = !PAUSED && !SCREENS[i].covered;
@@ -402,7 +439,7 @@ unsafe fn frame() {
                 );
             }
         }
-        SetTimer(BUTTON, 1, if active { 33 } else { 350 }, 0);
+        SetTimer(BUTTON, 1, if active { 33 } else { 200 }, 0);
     }
     let dt = now.wrapping_sub(LAST).min(100) as f32 / 1000.;
     LAST = now;
@@ -488,7 +525,7 @@ pub unsafe extern "system" fn start() -> ! {
     if FindWindowA(CLASS, 0) != 0 {
         ExitProcess(0)
     }
-    SetProcessDPIAware();
+    SetProcessDpiAwareness(2);
 
     let instance = GetModuleHandleA(0);
     let cl = Class {

@@ -24,6 +24,8 @@ jobs:
       - name: Test engine, fullscreen detection and media controls
         run: |
           cargo +stable test --locked --lib
+          rustc +stable --test windows/visibility.rs -o /tmp/test-visibility
+          /tmp/test-visibility
           gjs -m tests/fullscreen.js
           gjs -m tests/player.js
       - name: Package GNOME Shell extension

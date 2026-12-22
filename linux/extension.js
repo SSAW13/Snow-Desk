@@ -1,5 +1,5 @@
 import {DesktopPlayer} from './player.js';
-import {hasFullscreen} from './fullscreen.js';
+import {isOccupied} from './fullscreen.js';
 import GLib from 'gi://GLib';
 import St from 'gi://St';
 import Meta from 'gi://Meta';
@@ -73,7 +73,7 @@ export default class Snow extends Extension {
         ].map(([obj, name, cb]) => [obj, obj.connect(name, cb)]);
         this.rebuild();
         // Borderless windows may resize without a fullscreen or focus event.
-        this.watch = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 500, () => {
+        this.watch = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 200, () => {
             this.sync();
             return GLib.SOURCE_CONTINUE;
         });
@@ -130,7 +130,7 @@ export default class Snow extends Extension {
         for (const {monitor, layer, snow} of this.screens) {
             snow.visible = this.running;
             layer.visible = !overview &&
-                !hasFullscreen(global.display, monitor, windows, Meta.WindowType);
+                !isOccupied(global.display, monitor, windows, Meta.WindowType);
         }
         const active = this.running && this.screens.some(s => s.layer.visible);
         if (!active && this.timer) {
