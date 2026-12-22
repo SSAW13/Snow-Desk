@@ -1,0 +1,10 @@
+[package]
+name="snow-desk"
+version="0.1.0"
+edition="2021"
+[lib]
+name="flakes"
+crate-type=["cdylib","rlib"]
+[profile.release]
+panic="abort"
+opt-level="s"

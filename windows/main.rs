@@ -1,0 +1,408 @@
+#![no_std]
+#![no_main]
+#![windows_subsystem = "windows"]
+#[path = "../src/lib.rs"]
+mod flakes;
+#[link(name = "kernel32", kind = "raw-dylib")]
+extern "system" {
+    fn ExitProcess(code: u32) -> !;
+}
+type H = isize;
+type S = *const u8;
+#[repr(C)]
+struct Class {
+    style: u32,
+    proc: unsafe extern "system" fn(H, u32, H, H) -> H,
+    extra: [i32; 2],
+    instance: H,
+    icon: H,
+    cursor: H,
+    brush: H,
+    menu: H,
+    name: S,
+}
+#[repr(C)]
+struct Tray {
+    size: u32,
+    hwnd: H,
+    id: u32,
+    flags: u32,
+    msg: u32,
+    icon: H,
+    tip: [u16; 128],
+    rest: [u8; 680],
+}
+#[link(name = "kernel32", kind = "raw-dylib")]
+extern "system" {
+    fn GetModuleHandleA(s: H) -> H;
+    fn GetTickCount() -> u32;
+}
+#[link(name = "shell32", kind = "raw-dylib")]
+extern "system" {
+    fn Shell_NotifyIconW(cmd: u32, data: *const Tray) -> i32;
+}
+#[link(name = "user32", kind = "raw-dylib")]
+extern "system" {
+    fn RegisterClassA(c: *const Class) -> u16;
+    fn FindWindowA(c: S, t: H) -> H;
+    fn CreateWindowExA(
+        ex: u32,
+        c: S,
+        t: S,
+        style: u32,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        parent: H,
+        m: H,
+        instance: H,
+        p: H,
+    ) -> H;
+    fn LoadCursorA(h: H, id: H) -> H;
+    fn LoadIconA(h: H, id: H) -> H;
+    fn SetProcessDPIAware() -> i32;
+    fn GetSystemMetrics(i: i32) -> i32;
+    fn SetWindowPos(hwnd: H, after: H, x: i32, y: i32, w: i32, h: i32, flags: u32) -> i32;
+    fn ShowWindow(hwnd: H, cmd: i32) -> i32;
+    fn GetClassNameA(h: H, name: *mut u8, len: i32) -> i32;
+    fn GetForegroundWindow() -> H;
+    fn GetShellWindow() -> H;
+    fn GetWindowRect(hwnd: H, r: *mut i32) -> i32;
+    fn IsIconic(hwnd: H) -> i32;
+    fn SetForegroundWindow(hwnd: H) -> i32;
+    fn GetMessageA(m: *mut H, h: H, a: u32, b: u32) -> i32;
+    fn DispatchMessageA(m: *const H) -> H;
+    fn DefWindowProcA(h: H, m: u32, w: H, l: H) -> H;
+    fn SetTimer(h: H, id: usize, ms: u32, cb: H) -> usize;
+    fn CreatePopupMenu() -> H;
+    fn AppendMenuA(menu: H, flags: u32, id: H, label: S) -> i32;
+    fn TrackPopupMenu(menu: H, flags: u32, x: i32, y: i32, r: i32, h: H, p: H) -> i32;
+    fn DestroyMenu(m: H) -> i32;
+    fn UpdateLayeredWindow(
+        hwnd: H,
+        dst: H,
+        pos: *const i32,
+        size: *const i32,
+        src: H,
+        origin: *const i32,
+        key: u32,
+        blend: *const u8,
+        flags: u32,
+    ) -> i32;
+    fn GetDC(h: H) -> H;
+    fn ReleaseDC(h: H, dc: H) -> i32;
+    fn DrawTextA(dc: H, s: S, n: i32, r: *mut i32, flags: u32) -> i32;
+    fn RegisterWindowMessageA(s: S) -> u32;
+}
+#[link(name = "gdi32", kind = "raw-dylib")]
+extern "system" {
+    fn CreateCompatibleDC(dc: H) -> H;
+    fn CreateDIBSection(
+        dc: H,
+        info: *const i32,
+        usage: u32,
+        bits: *mut *mut u32,
+        section: H,
+        offset: u32,
+    ) -> H;
+    fn SelectObject(dc: H, obj: H) -> H;
+    fn SetTextColor(dc: H, c: u32) -> u32;
+    fn SetBkMode(dc: H, m: i32) -> i32;
+}
+#[link(name = "advapi32", kind = "raw-dylib")]
+extern "system" {
+    fn RegSetKeyValueA(key: H, path: S, name: S, kind: u32, data: *const u8, n: u32) -> i32;
+    fn RegGetValueA(
+        key: H,
+        path: S,
+        name: S,
+        flags: u32,
+        kind: H,
+        data: *mut u8,
+        n: *mut u32,
+    ) -> i32;
+}
+#[no_mangle]
+static _fltused: i32 = 0;
+const CLASS: S = c"SnowDeskRust".as_ptr().cast();
+const KEY: H = 0x80000001u32 as i32 as H;
+const PATH: S = c"Software\\SnowDesk".as_ptr().cast();
+const VALUE: S = c"Settings".as_ptr().cast();
+static mut SETTINGS: [u8; 5] = [2, 2, 2, 2, 3];
+static mut SNOW: H = 0;
+static mut BUTTON: H = 0;
+static mut DC: H = 0;
+static mut BITS: *mut u32 = core::ptr::null_mut();
+static mut POINTS: *const flakes::Flake = core::ptr::null();
+static mut W: i32 = 0;
+static mut HEIGHT: i32 = 0;
+static mut PAUSED: bool = false;
+static mut BUTTON_HIDDEN: bool = false;
+static mut HIDDEN: bool = false;
+static mut TASKBAR: u32 = 0;
+static mut LAST: u32 = 0;
+
+unsafe fn tray(cmd: u32) {
+    // NOTIFYICONDATAW (x64). Only the header and tooltip are used.
+    let mut t: Tray = core::mem::zeroed();
+    t.size = core::mem::size_of::<Tray>() as u32;
+    t.hwnd = BUTTON;
+    t.id = 1;
+    t.flags = 7;
+    t.msg = 0x8001;
+    t.icon = LoadIconA(0, 32512);
+    for (i, c) in "Snow Desk".encode_utf16().enumerate() {
+        t.tip[i] = c;
+    }
+    Shell_NotifyIconW(cmd, &t);
+}
+unsafe fn menu() {
+    let root = CreatePopupMenu();
+    let names = [c"Intensity", c"Speed", c"Size", c"Wind", c"Brightness"];
+    let choices = [
+        [c"40", c"100", c"180", c"300", c"500"],
+        [c"0.5x", c"0.75x", c"1x", c"1.5x", c"2x"],
+        [c"2 px", c"4 px", c"6 px", c"8 px", c"10 px"],
+        [c"-80", c"-35", c"0", c"+35", c"+80"],
+        [c"20%", c"40%", c"60%", c"80%", c"100%"],
+    ];
+    AppendMenuA(
+        root,
+        0,
+        1,
+        if PAUSED { c"Resume" } else { c"Pause" }.as_ptr().cast(),
+    );
+    for i in 0..5 {
+        let sub = CreatePopupMenu();
+        for j in 0..5 {
+            AppendMenuA(
+                sub,
+                if SETTINGS[i] == j as u8 { 8 } else { 0 },
+                (10 + i * 5 + j) as H,
+                choices[i][j].as_ptr().cast(),
+            );
+        }
+        AppendMenuA(root, 16, sub, names[i].as_ptr().cast());
+    }
+    AppendMenuA(root, 0, 2, c"Exit".as_ptr().cast());
+    SetForegroundWindow(BUTTON);
+    let cmd = TrackPopupMenu(root, 0x10a, W - 16, 52, 0, BUTTON, 0);
+    DestroyMenu(root);
+    match cmd {
+        1 => PAUSED = !PAUSED,
+        2 => {
+            tray(2);
+            ExitProcess(0)
+        }
+        10..=34 => {
+            SETTINGS[((cmd - 10) / 5) as usize] = (cmd % 5) as u8;
+            RegSetKeyValueA(KEY, PATH, VALUE, 3, (&raw const SETTINGS).cast(), 5);
+        }
+        _ => (),
+    }
+    SetWindowPos(BUTTON, 1, 0, 0, 0, 0, 0x13);
+    SetWindowPos(SNOW, 1, 0, 0, 0, 0, 0x13);
+}
+unsafe fn fullscreen() -> bool {
+    let h = GetForegroundWindow();
+    let mut r = [0; 4];
+    let mut name = [0u8; 32];
+    let len = GetClassNameA(h, name.as_mut_ptr(), 32);
+    if matches!(
+        &name[..len as usize],
+        b"WorkerW" | b"Progman" | b"Shell_TrayWnd"
+    ) {
+        return false;
+    }
+    h != 0
+        && h != SNOW
+        && h != BUTTON
+        && h != GetShellWindow()
+        && IsIconic(h) == 0
+        && GetWindowRect(h, r.as_mut_ptr()) != 0
+        && r[0] <= 0
+        && r[1] <= 0
+        && r[2] >= W
+        && r[3] >= HEIGHT
+}
+unsafe fn frame() {
+    let full = fullscreen();
+    let hide = PAUSED || full;
+    if hide != HIDDEN {
+        HIDDEN = hide;
+        ShowWindow(SNOW, if hide { 0 } else { 8 });
+        SetTimer(SNOW, 1, if hide { 350 } else { 33 }, 0);
+    }
+    if full != BUTTON_HIDDEN {
+        BUTTON_HIDDEN = full;
+        ShowWindow(BUTTON, if full { 0 } else { 8 });
+        if !full {
+            SetWindowPos(BUTTON, 1, 0, 0, 0, 0, 0x13);
+        }
+    }
+    if !full && !hide && LAST == 0 {
+        SetWindowPos(SNOW, 1, 0, 0, 0, 0, 0x13);
+    }
+    if hide {
+        LAST = 0;
+        return;
+    }
+    let now = GetTickCount();
+    let dt = now.wrapping_sub(LAST).min(100) as f32 / 1000.;
+    LAST = now;
+    let [a, b, c, d, e] = SETTINGS.map(usize::from);
+    let count = [40, 100, 180, 300, 500][a];
+    flakes::step(
+        count,
+        dt,
+        [0.5, 0.75, 1., 1.5, 2.][b],
+        [-80., -35., 0., 35., 80.][d],
+        W as f32,
+        HEIGHT as f32,
+    );
+    // Top-down premultiplied BGRA, transparent outside the flakes.
+    BITS.write_bytes(0, (W * HEIGHT) as usize);
+    for i in 0..count {
+        let f = *POINTS.add(i);
+        let x = (f.x * W as f32) as i32;
+        let y = (f.y * HEIGHT as f32) as i32;
+        let radius = (c + 1) as f32 * (0.35 + 0.65 * f.depth);
+        let r = radius as i32;
+        for j in -r..=r {
+            for k in -r..=r {
+                if (x + k) as u32 >= W as u32 || (y + j) as u32 >= HEIGHT as u32 {
+                    continue;
+                }
+                let alpha = (radius * radius + 0.5 - (j * j + k * k) as f32).clamp(0., 1.)
+                    * (e + 1) as f32
+                    * (20. + 30. * f.depth);
+                *BITS.add(((y + j) * W + x + k) as usize) = alpha as u32 * 0x01010101;
+            }
+        }
+    }
+    UpdateLayeredWindow(
+        SNOW,
+        0,
+        [0, 0].as_ptr(),
+        [W, HEIGHT].as_ptr(),
+        DC,
+        [0, 0].as_ptr(),
+        0,
+        [0, 0, 255, 1].as_ptr(),
+        2,
+    );
+}
+unsafe extern "system" fn procedure(h: H, m: u32, w: H, l: H) -> H {
+    if TASKBAR != 0 && m == TASKBAR && h == BUTTON {
+        tray(0);
+        return 0;
+    }
+    match m {
+        0x113 if h == SNOW => frame(),
+        0x202 | 0x205 if h == BUTTON => menu(),
+        0x8001 if l == 0x202 || l == 0x205 => menu(),
+        15 if h == BUTTON => {
+            DefWindowProcA(h, m, w, l);
+            let dc = GetDC(h);
+            SetBkMode(dc, 1);
+            SetTextColor(dc, 0xffffff);
+            DrawTextA(
+                dc,
+                c"Snow  v".as_ptr().cast(),
+                -1,
+                [0, 0, 84, 32].as_mut_ptr(),
+                37,
+            );
+            ReleaseDC(h, dc);
+        }
+        16 => {
+            tray(2);
+            ExitProcess(0)
+        }
+        _ => return DefWindowProcA(h, m, w, l),
+    }
+    0
+}
+#[no_mangle]
+pub unsafe extern "system" fn start() -> ! {
+    if FindWindowA(CLASS, 0) != 0 {
+        ExitProcess(0)
+    }
+    SetProcessDPIAware();
+    W = GetSystemMetrics(0);
+    HEIGHT = GetSystemMetrics(1);
+    let instance = GetModuleHandleA(0);
+    let cl = Class {
+        style: 0,
+        proc: procedure,
+        extra: [0; 2],
+        instance,
+        icon: 0,
+        cursor: LoadCursorA(0, 32512),
+        brush: 14,
+        menu: 0,
+        name: CLASS,
+    };
+    if RegisterClassA(&cl) == 0 {
+        ExitProcess(1)
+    }
+    let mut v = [0u8; 5];
+    let mut len = 5;
+    if RegGetValueA(KEY, PATH, VALUE, 8, 0, v.as_mut_ptr(), &mut len) == 0
+        && len == 5
+        && v.iter().all(|i| *i < 5)
+    {
+        SETTINGS = v;
+    }
+    POINTS = flakes::init(GetTickCount());
+    DC = CreateCompatibleDC(0);
+    let info = [40, W, -HEIGHT, 0x200001, 0, 0, 0, 0, 0, 0];
+    let bmp = CreateDIBSection(DC, info.as_ptr(), 0, &raw mut BITS, 0, 0);
+    if bmp == 0 || DC == 0 {
+        ExitProcess(2)
+    }
+    SelectObject(DC, bmp);
+    // Layered, click-through tool window without activation.
+    SNOW = CreateWindowExA(
+        0x080800a0,
+        CLASS,
+        c"Snow Desk".as_ptr().cast(),
+        0x80000000,
+        0,
+        0,
+        W,
+        HEIGHT,
+        0,
+        0,
+        instance,
+        0,
+    );
+    BUTTON = CreateWindowExA(
+        0x08000080,
+        CLASS,
+        c"Snow settings".as_ptr().cast(),
+        0x80000000,
+        W - 100,
+        14,
+        84,
+        32,
+        0,
+        0,
+        instance,
+        0,
+    );
+    if SNOW == 0 || BUTTON == 0 {
+        ExitProcess(3)
+    }
+    TASKBAR = RegisterWindowMessageA(c"TaskbarCreated".as_ptr().cast());
+    tray(0);
+    SetWindowPos(BUTTON, 1, 0, 0, 0, 0, 0x53);
+    SetWindowPos(SNOW, 1, 0, 0, 0, 0, 0x53);
+    SetTimer(SNOW, 1, 33, 0);
+    let mut msg = [0isize; 8];
+    while GetMessageA(msg.as_mut_ptr(), 0, 0, 0) > 0 {
+        DispatchMessageA(msg.as_ptr());
+    }
+    ExitProcess(0)
+}

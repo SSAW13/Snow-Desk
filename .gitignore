@@ -1,0 +1,21 @@
+# Rust build output
+target/
+/dist/
+/linux/flakes.wasm
+**/*.rs.bk
+
+# Local settings and credentials
+/.agents/
+/.codex/
+/.aws/
+.env
+.env.*
+!.env.example
+.cargo/credentials*
+.idea/
+.vscode/
+*.swp
+*.log
+.DS_Store
+Thumbs.db
+/snow-desk.bundle
