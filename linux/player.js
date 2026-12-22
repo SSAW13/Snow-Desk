@@ -8,7 +8,15 @@ const path = '/org/mpris/MediaPlayer2';
 const iface = 'org.mpris.MediaPlayer2.Player';
 
 export class DesktopPlayer {
-    constructor() {
+    static supported() {
+        try {
+            return !!Gio.DBus.session && !Gio.DBus.session.is_closed();
+        } catch {
+            return false;
+        }
+    }
+
+    constructor(enabled = true) {
         this.cancel = new Gio.Cancellable();
         this.card = new St.BoxLayout({
             orientation: Clutter.Orientation.VERTICAL, reactive: true, track_hover: true,
@@ -44,12 +52,21 @@ export class DesktopPlayer {
         this.card.add_child(this.controls);
         this.card.connect('notify::hover', () => {
             this.controls.visible = this.card.hover;
-            if (!this.card.hover) {
-                this.held = null;
-                if (!this.playing)
-                    this.card.hide();
-            }
         });
+        this.setEnabled(enabled);
+    }
+
+    setEnabled(enabled) {
+        if (this.enabled === enabled)
+            return;
+        this.enabled = enabled;
+        if (!enabled) {
+            if (this.watch)
+                GLib.Source.remove(this.watch);
+            this.watch = 0;
+            this.card.hide();
+            return;
+        }
         this.watch = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 800, () => {
             this.refresh();
             return GLib.SOURCE_CONTINUE;
@@ -82,24 +99,27 @@ export class DesktopPlayer {
     }
 
     async refresh() {
-        if (this.busy || this.cancel.is_cancelled())
+        if (!this.enabled || this.busy || this.cancel.is_cancelled())
             return;
         this.busy = true;
         try {
             const names = await this.call('org.freedesktop.DBus', '/org/freedesktop/DBus',
                 'org.freedesktop.DBus', 'ListNames', null);
-            if (this.cancel.is_cancelled())
+            if (!this.enabled || this.cancel.is_cancelled())
                 return;
             const players = await Promise.all((names ?? [])
                 .filter(name => name.startsWith('org.mpris.MediaPlayer2.'))
                 .map(async name => ({name, props: await this.call(name, path,
                     'org.freedesktop.DBus.Properties', 'GetAll', new GLib.Variant('(s)', [iface]))})));
-            if (this.cancel.is_cancelled())
+            if (!this.enabled || this.cancel.is_cancelled())
                 return;
             const playing = p => p.props?.PlaybackStatus === 'Playing' && p.props.Metadata?.['xesam:title'];
             const current = players.find(p => p.name === this.bus && playing(p)) ??
-                players.find(playing) ?? players.find(p => this.card.hover && p.name === this.held &&
-                    p.props?.PlaybackStatus === 'Paused' && p.props.Metadata?.['xesam:title']);
+                players.find(playing) ?? players.find(p => p.name === this.held &&
+                    ['Paused', 'Stopped'].includes(p.props?.PlaybackStatus));
+            if (!current || current.name !== this.held ||
+                (!this.playing && current.props.PlaybackStatus === 'Playing'))
+                this.held = null;
             this.bus = current?.name;
             this.playing = current?.props.PlaybackStatus === 'Playing';
             if (!current) {
@@ -107,14 +127,17 @@ export class DesktopPlayer {
                 return;
             }
             const meta = current.props.Metadata;
-            this.title.text = meta['xesam:title'];
-            this.artist.text = (meta['xesam:artist'] ?? []).join(', ');
-            this.artist.visible = !!this.artist.text;
+            // Some players clear metadata on Stop but still accept Play.
+            if (meta?.['xesam:title']) {
+                this.title.text = meta['xesam:title'];
+                this.artist.text = (meta['xesam:artist'] ?? []).join(', ');
+                this.artist.visible = !!this.artist.text;
+            }
             this.toggle.icon_name = this.playing ? 'media-playback-pause-symbolic' : 'media-playback-start-symbolic';
             this.toggleButton.accessible_name = this.playing ? 'Пауза' : 'Воспроизвести';
             this.card.show();
         } catch (error) {
-            if (!this.cancel.is_cancelled())
+            if (this.enabled && !this.cancel.is_cancelled())
                 this.card.hide();
         } finally {
             this.busy = false;
@@ -122,16 +145,17 @@ export class DesktopPlayer {
     }
 
     async command(command) {
-        if (!this.bus)
+        if (!this.enabled || !this.bus)
             return;
-        this.held = command === 'PlayPause' && this.playing ? this.bus : null;
+        if (command === 'PlayPause' && this.playing)
+            this.held = this.bus;
         await this.call(this.bus, path, iface, command, null);
         this.refresh();
     }
 
     destroy() {
         this.cancel.cancel();
-        GLib.Source.remove(this.watch);
+        this.setEnabled(false);
         this.card.destroy();
     }
 }

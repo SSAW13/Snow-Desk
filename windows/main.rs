@@ -249,6 +249,12 @@ unsafe fn menu() {
         1,
         if PAUSED { c"Resume" } else { c"Pause" }.as_ptr().cast(),
     );
+    AppendMenuA(
+        root,
+        player::menu_flags(),
+        3,
+        c"Mini player".as_ptr().cast(),
+    );
     for i in 0..5 {
         let sub = CreatePopupMenu();
         for j in 0..5 {
@@ -270,6 +276,7 @@ unsafe fn menu() {
     DestroyMenu(root);
     match cmd {
         1 => PAUSED = !PAUSED,
+        3 => player::toggle(),
         2 => {
             tray(2);
             ExitProcess(0)

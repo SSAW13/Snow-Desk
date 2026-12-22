@@ -21,10 +21,13 @@ export default class Snow extends Extension {
         const bytes = GLib.file_get_contents(this.path + '/flakes.wasm')[1];
         this.module = new WebAssembly.Module(bytes);
         this.file = GLib.get_user_config_dir() + '/snow-desk.json';
+        this.playerEnabled = true;
         this.values = [2, 2, 2, 2, 3];
         if (GLib.file_test(this.file, GLib.FileTest.EXISTS)) {
             try {
-                const v = JSON.parse(new TextDecoder().decode(GLib.file_get_contents(this.file)[1]));
+                const config = JSON.parse(new TextDecoder().decode(GLib.file_get_contents(this.file)[1]));
+                const v = Array.isArray(config) ? config : config.values;
+                this.playerEnabled = config.playerEnabled !== false;
                 if (Array.isArray(v) && v.length === 5 && v.every(i => Number.isInteger(i) && i >= 0 && i < 5))
                     this.values = v;
             } catch (e) { console.warn(e.message); }
@@ -35,7 +38,18 @@ export default class Snow extends Extension {
         const toggle = new PopupMenu.PopupSwitchMenuItem('Снег', true);
         this.button.menu.addMenuItem(toggle);
         this.running = true;
-        this.player = new DesktopPlayer();
+        const supported = DesktopPlayer.supported();
+        this.player = supported ? new DesktopPlayer(this.playerEnabled) : null;
+        const playerToggle = new PopupMenu.PopupSwitchMenuItem('Мини-плеер', supported && this.playerEnabled);
+        this.button.menu.addMenuItem(playerToggle);
+        playerToggle.setSensitive(supported);
+        playerToggle.connect('toggled', (_, on) => {
+            if (!this.player)
+                return;
+            this.playerEnabled = on;
+            this.player.setEnabled(on);
+            this.saveSettings();
+        });
         toggle.connect('toggled', (_, on) => { this.running = on; this.sync(); });
         options.forEach(([title, levels], i) => {
             const sub = new PopupMenu.PopupSubMenuMenuItem(title);
@@ -46,7 +60,7 @@ export default class Snow extends Extension {
                 this.values[i] = j;
                 update();
                 this.rebuild();
-                GLib.file_set_contents(this.file, JSON.stringify(this.values));
+                this.saveSettings();
             }));
         });
         this.signals = [
@@ -65,14 +79,20 @@ export default class Snow extends Extension {
         });
     }
 
+    saveSettings() {
+        GLib.file_set_contents(this.file, JSON.stringify({
+            values: this.values, playerEnabled: this.playerEnabled,
+        }));
+    }
+
     rebuild() {
-        this.player.place(null);
+        this.player?.place(null);
         for (const screen of this.screens ?? [])
             screen.layer.destroy();
         this.screens = Main.layoutManager.monitors.map(m => this.createScreen(m));
         const primary = this.screens.find(s => s.monitor.index === Main.layoutManager.primaryIndex);
         if (primary)
-            this.player.place(primary.layer, primary.monitor);
+            this.player?.place(primary.layer, primary.monitor);
         this.sync();
     }
 
@@ -136,7 +156,7 @@ export default class Snow extends Extension {
     }
 
     disable() {
-        this.player.destroy();
+        this.player?.destroy();
         this.player = null;
         GLib.Source.remove(this.watch);
         for (const [obj, id] of this.signals)

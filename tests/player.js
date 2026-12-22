@@ -5,6 +5,7 @@ const source = new TextDecoder().decode(GLib.file_get_contents('linux/player.js'
 const Player = new Function('GLib', 'Gio', source.replace(/^import .*$/gm, '')
     .replace('export class DesktopPlayer', 'return class DesktopPlayer'))(GLib, Gio);
 const p = Object.create(Player.prototype);
+p.enabled = true;
 p.cancel = new Gio.Cancellable();
 p.card = {show() { this.visible = true; }, hide() { this.visible = false; }, hover: false};
 p.toggle = {};
@@ -50,6 +51,19 @@ for (const command of ['Previous', 'Next']) {
 }
 await p.command('PlayPause');
 await check('resume under cursor', true);
+p.card.hover = false;
+await check('pause persists after mouse leaves', true);
+status = 'Stopped';
+title = '';
+await check('stop keeps existing controls', true);
+if (p.title.text !== 'Снег')
+    throw Error('lost title after stop');
+title = 'Снег';
+status = 'Paused';
+p.setEnabled(false);
+await check('disabled while paused', false);
+p.setEnabled(true);
+await check('enabled again while paused', true);
 await p.command('PlayPause');
 await check('resumed', true);
 status = 'Paused';
@@ -58,3 +72,13 @@ p.card.hover = false;
 status = 'Playing';
 title = '';
 await check('missing title', false);
+
+title = 'Снег';
+await check('track returns', true);
+await p.command('PlayPause');
+await check('paused before app closes', true);
+names = [];
+await check('closed session clears card', false);
+names = [bus];
+await check('new idle session stays hidden', false);
+p.setEnabled(false);

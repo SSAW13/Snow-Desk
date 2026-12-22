@@ -102,14 +102,20 @@ impl Media {
             ..Self::default()
         })
     }
-    pub unsafe fn tick(&mut self, now: u32) {
+    pub fn supported(&self) -> bool {
+        self.manager.is_some()
+    }
+    pub unsafe fn initializing(&mut self) -> bool {
         if let Some(op) = self.request.as_ref() {
             if op.pending() {
-                return;
+                return true;
             }
             self.manager = op.object(8);
             self.request = None;
         }
+        false
+    }
+    pub unsafe fn tick(&mut self, now: u32) {
         if self.command.as_ref().is_some_and(|op| !op.pending()) {
             self.command = None;
         }
@@ -131,14 +137,18 @@ impl Media {
             self.last = 0;
         }
         self.session = current;
+        let was_playing = self.playing;
         self.playing = false;
         let Some(session) = self.session.as_ref() else {
             return;
         };
         let status = session.object(9).and_then(|o| o.get::<i32>(7));
         self.playing = status == Some(4);
+        if self.playing && !was_playing {
+            self.held = false;
+        }
         if !self.playing {
-            self.held &= status == Some(5);
+            self.held &= matches!(status, Some(3 | 5));
             if !self.held {
                 self.title.fill(0);
                 self.artist.fill(0);
@@ -168,7 +178,7 @@ impl Media {
         let Some(session) = self.session.as_ref() else {
             return;
         };
-        // Previous, play/pause, next. Keep a paused control only under the cursor.
+        // Previous, play/pause, next. Keep the card until playback resumes or the session ends.
         let slot = match index {
             0 => 17,
             1 => {
@@ -182,7 +192,9 @@ impl Media {
             _ => return,
         };
         self.command = session.object(slot);
-        self.held = slot == 11 && self.command.is_some();
+        if slot == 11 && self.command.is_some() {
+            self.held = true;
+        }
         self.last = 0;
     }
 }

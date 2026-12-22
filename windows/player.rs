@@ -39,7 +39,56 @@ const WIDTH: i32 = 240;
 const HEADER: i32 = 56;
 const OPEN: i32 = 100;
 
+const PREF: S = c"PlayerEnabled".as_ptr().cast();
+static mut ENABLED: bool = true;
+
+pub unsafe fn supported() -> bool {
+    WINDOW != 0
+        && (&*(&raw const MEDIA))
+            .as_ref()
+            .is_some_and(Media::supported)
+}
+pub unsafe fn menu_flags() -> u32 {
+    if !supported() {
+        1
+    } else if ENABLED {
+        8
+    } else {
+        0
+    }
+}
+pub unsafe fn toggle() {
+    if !supported() {
+        return;
+    }
+    ENABLED = !ENABLED;
+    let value = ENABLED as u32;
+    RegSetKeyValueA(KEY, PATH, PREF, 4, (&value as *const u32).cast(), 4);
+    if ENABLED {
+        LAST_POLL = GetTickCount().wrapping_sub(300);
+        SetTimer(BUTTON, 2, 100, 0);
+        tick();
+    } else {
+        KillTimer(BUTTON, 2);
+        HOVER = false;
+        ShowWindow(WINDOW, 0);
+    }
+}
 pub unsafe fn init(instance: H) {
+    let mut value = 1u32;
+    let mut len = 4;
+    if RegGetValueA(
+        KEY,
+        PATH,
+        PREF,
+        16,
+        0,
+        (&mut value as *mut u32).cast(),
+        &mut len,
+    ) == 0
+    {
+        ENABLED = value != 0;
+    }
     let Some(media) = Media::new() else { return };
     MEDIA = Some(media);
     WINDOW = CreateWindowExA(
@@ -64,6 +113,13 @@ pub unsafe fn tick() {
     let Some(m) = (&mut *(&raw mut MEDIA)).as_mut() else {
         return;
     };
+    if m.initializing() {
+        return;
+    }
+    if !m.supported() || !ENABLED {
+        KillTimer(BUTTON, 2);
+        return;
+    }
     let now = GetTickCount();
     let poll = now.wrapping_sub(LAST_POLL) >= 300;
     if poll {
@@ -73,9 +129,6 @@ pub unsafe fn tick() {
     let mut pos = [0i32; 2];
     GetCursorPos(pos.as_mut_ptr());
     let hover = WindowFromPoint(core::mem::transmute::<[i32; 2], i64>(pos)) == WINDOW;
-    if !hover {
-        m.held = false;
-    }
     let visible = IsWindowVisible(WINDOW) != 0;
     let covered = (0..COUNT).any(|i| SCREENS[i].rect[..2] == [0, 0] && SCREENS[i].covered);
     if covered || !(m.playing || m.held) || m.title[0] == 0 {
