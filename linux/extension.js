@@ -1,5 +1,5 @@
 import {DesktopPlayer} from './player.js';
-import {isOccupied} from './fullscreen.js';
+import {isOccupied, visibleWindows} from './fullscreen.js';
 import GLib from 'gi://GLib';
 import St from 'gi://St';
 import Meta from 'gi://Meta';
@@ -63,6 +63,8 @@ export default class Snow extends Extension {
                 this.saveSettings();
             }));
         });
+        this.button.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem(
+            'Snow Desk ' + this.metadata['version-name']));
         this.signals = [
             [global.display, 'in-fullscreen-changed', () => this.sync()],
             [global.display, 'notify::focus-window', () => this.sync()],
@@ -126,7 +128,7 @@ export default class Snow extends Extension {
     }
 
     sync(overview = Main.overview.visible) {
-        const windows = global.workspace_manager.get_active_workspace().list_windows();
+        const windows = visibleWindows(global);
         for (const {monitor, layer, snow} of this.screens) {
             snow.visible = this.running;
             layer.visible = !overview &&
